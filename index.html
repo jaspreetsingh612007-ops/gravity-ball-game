@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0a1020">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>FLIP — one tap gravity game</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{
+    margin:0;padding:0;height:100%;overflow:hidden;background:#0a1020;
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;
+    touch-action:none;overscroll-behavior:none;
+  }
+  #c{display:block;position:fixed;inset:0;width:100%;height:100%}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  var cvs = document.getElementById('c');
+  var ctx = cvs.getContext('2d', { alpha: false });
+  var TAU = Math.PI * 2;
+
+  /* ---------------- tuning ---------------- */
+  var BAR_T  = 7;     // bar thickness, world units
+  var GRAV   = 270;   // gravity, units per second squared
+  var VMAX   = 170;   // max fall / rise speed
+  var R      = 4;     // ball radius
+  var SPACING = 66;   // distance between bars
+  var SPEED0 = 50, SPEEDMAX = 92;
+
+  /* ---------------- layout ---------------- */
+  var W = 0, H = 0, DPR = 1, S = 1, UW = 100;
+  var FX = 0, FW = 0;               // play field origin + width in px
+  var bgGrad = null;
+
+  /* ---------------- state ---------------- */
+  var m = {
+    mode: 'menu',   // menu | play | dead
+    t: 0,
+    score: 0,
+    best: 0,
+    newBest: false,
+    speed: SPEED0,
+    dist: 0,
+    grav: 1,
+    shake: 0,
+    pulse: 0,
+    lock: 0
+  };
+  var ball  = { x: 0, y: 50, vy: 0 };
+  var bars  = [];
+  var parts = [];
+  var trail = [];
+  var bgOff = 0;
+  var muteRect = { x1: 0, y1: 0, x2: 0, y2: 0 }, ms = 24;
+
+  try { m.best = parseInt(localStorage.getItem('flip.best') || '0', 10) || 0; } catch (e) { m.best = 0; }
+
+  /* ---------------- sound (synthesised, no files) ---------------- */
+  var AC = null, master = null, muted = false;
+  try { muted = localStorage.getItem('flip.muted') === '1'; } catch (e) {}
+
+  function audioInit() {
+    var Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return;
+    if (!AC) {
+      try { AC = new Ctor(); } catch (e) { AC = null; return; }
+      master = AC.createGain();
+      master.gain.value = 0.5;
+      master.connect(AC.destination);
+    }
+    if (AC.state === 'suspended' && AC.resume) AC.resume();
+  }
+
+  function tone(f0, f1, dur, vol, type, delay) {
+    if (!AC || muted) return;
+    var t = AC.currentTime + (delay || 0);
+    var o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'triangle';
+    o.frequency.setValueAtTime(f0, t);
+    if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g);
+    g.connect(master);
+    o.start(t);
+    o.stop(t + dur + 0.03);
+  }
+
+  function noiseBurst(dur, vol, cutoff) {
+    if (!AC || muted) return;
+    var n = Math.max(1, Math.floor(AC.sampleRate * dur));
+    var buf = AC.createBuffer(1, n, AC.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    var src = AC.createBufferSource();
+    src.buffer = buf;
+    var f = AC.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.value = cutoff || 1400;
+    var g = AC.createGain();
+    g.gain.value = vol;
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start();
+  }
+
+  function sfxFlip() {
+    tone(m.grav === 1 ? 640 : 480, m.grav === 1 ? 400 : 780, 0.085, 0.16, 'triangle');
+  }
+  function sfxScore() {
+    var k = 760 + Math.min(m.score, 12) * 42;
+    tone(k, k * 1.25, 0.055, 0.10, 'square');
+  }
+  function sfxStart() {
+    tone(520, 790, 0.10, 0.12, 'triangle', 0);
+    tone(790, 1060, 0.12, 0.10, 'triangle', 0.09);
+  }
+  function sfxDie() {
+    noiseBurst(0.32, 0.26, 1600);
+    tone(200, 55, 0.45, 0.20, 'sawtooth');
+    if (m.newBest) {
+      tone(660, 660, 0.10, 0.09, 'triangle', 0.38);
+      tone(880, 880, 0.10, 0.09, 'triangle', 0.50);
+      tone(1180, 1180, 0.18, 0.09, 'triangle', 0.62);
+    }
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    try { localStorage.setItem('flip.muted', muted ? '1' : '0'); } catch (e) {}
+    if (!muted) tone(880, 1240, 0.08, 0.12, 'triangle');
+  }
+
+  function inMute(ev) {
+    var x = ev.clientX - FX, y = ev.clientY;
+    return x > muteRect.x1 - 12 && x < muteRect.x2 + 12 &&
+           y > muteRect.y1 - 12 && y < muteRect.y2 + 12;
+  }
+
+  /* ---------------- setup ---------------- */
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    cvs.width  = Math.round(W * DPR);
+    cvs.height = Math.round(H * DPR);
+    S  = H / 100;                    // one world unit in px
+    FW = Math.min(W, H * 0.72);      // keep a phone-like column on wide screens
+    FX = (W - FW) / 2;
+    UW = FW / S;                     // field width in world units
+    ball.x = UW * 0.24;
+
+    var pad = Math.max(8, S * 1.2);
+    ms = Math.max(22, Math.min(FW, H) * 0.065);
+    muteRect.x1 = FW - ms - pad;
+    muteRect.y1 = pad;
+    muteRect.x2 = FW - pad;
+    muteRect.y2 = pad + ms;
+
+    bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0,    '#0a1020');
+    bgGrad.addColorStop(0.55, '#111d35');
+    bgGrad.addColorStop(1,    '#070c16');
+  }
+
+  /* ---------------- game flow ---------------- */
+  function reset() {
+    sfxStart();
+    m.mode = 'play';
+    m.t = 0; m.score = 0; m.speed = SPEED0;
+    m.dist = SPACING - 26;
+    m.grav = 1; m.shake = 0; m.pulse = 0; m.lock = 0;
+    m.newBest = false;
+    ball.y = 50; ball.vy = 40;
+    bars.length = 0; parts.length = 0; trail.length = 0;
+  }
+
+  function flip() {
+    m.grav *= -1;
+    sfxFlip();
+    ball.vy = m.grav * 36;
+    for (var i = 0; i < 7; i++) {
+      var a = Math.random() * TAU, sp = 8 + Math.random() * 22;
+      parts.push({
+        x: ball.x, y: ball.y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        life: 0.35 + Math.random() * 0.25, max: 0.6,
+        r: 0.6 + Math.random() * 1.2
+      });
+    }
+  }
+
+  function die() {
+    if (m.mode !== 'play') return;
+    m.mode = 'dead';
+    m.shake = 1;
+    m.lock = 0.5;
+    for (var i = 0; i < 34; i++) {
+      var a = Math.random() * TAU, sp = 10 + Math.random() * 55;
+      parts.push({
+        x: ball.x, y: ball.y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        life: 0.5 + Math.random() * 0.6, max: 1.1,
+        r: 0.8 + Math.random() * 1.8
+      });
+    }
+    if (m.score > m.best) {
+      m.best = m.score; m.newBest = true;
+      try { localStorage.setItem('flip.best', String(m.best)); } catch (e) {}
+    }
+    sfxDie();
+  }
+
+  function tap(e) {
+    if (e && e.cancelable) e.preventDefault();
+    audioInit();
+    if (e && e.clientX !== undefined && inMute(e)) { toggleMute(); return; }
+    if (m.mode === 'menu') { reset(); return; }
+    if (m.mode === 'dead') { if (m.lock > 0) return; reset(); return; }
+    flip();
+  }
+
+  window.addEventListener('pointerdown', tap, { passive: false });
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'KeyM') { audioInit(); toggleMute(); return; }
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'KeyW' || e.code === 'Enter') {
+      e.preventDefault();
+      tap(null);
+    }
+  }, { passive: false });
+
+  /* ---------------- logic ---------------- */
+  function spawnBar() {
+    bars.push({ x: UW + 12, side: Math.random() < 0.5 ? 1 : -1, h: 18 + Math.random() * 34, done: false });
+  }
+
+  function updateParts(dt) {
+    for (var i = parts.length - 1; i >= 0; i--) {
+      var p = parts[i];
+      p.life -= dt;
+      if (p.life <= 0) { parts.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= (1 - 2.2 * dt);
+      p.vy = p.vy * (1 - 2.2 * dt) + 30 * dt;
+    }
+  }
+
+  function update(dt) {
+    m.t += dt;
+    m.shake = Math.max(0, m.shake - dt * 2.6);
+    m.pulse = Math.max(0, m.pulse - dt * 3.5);
+    m.lock  = Math.max(0, m.lock  - dt);
+
+    if (m.mode === 'menu') {
+      ball.y = 50 + Math.sin(m.t * 2) * 10;
+      bgOff = (bgOff + 10 * dt) % 12;
+      updateParts(dt);
+      return;
+    }
+    if (m.mode === 'dead') { updateParts(dt); return; }
+
+    m.speed = Math.min(SPEEDMAX, SPEED0 + m.score * 1.15);
+    bgOff = (bgOff + m.speed * dt) % 12;
+
+    /* ball */
+    ball.vy += m.grav * GRAV * dt;
+    if (ball.vy >  VMAX) ball.vy =  VMAX;
+    if (ball.vy < -VMAX) ball.vy = -VMAX;
+    ball.y += ball.vy * dt;
+    if (ball.y > 100 - R) { ball.y = 100 - R; if (ball.vy > 0) ball.vy = -ball.vy * 0.22; }
+    if (ball.y < R)       { ball.y = R;       if (ball.vy < 0) ball.vy = -ball.vy * 0.22; }
+
+    trail.push({ x: ball.x, y: ball.y });
+    if (trail.length > 16) trail.shift();
+
+    /* bars */
+    m.dist += m.speed * dt;
+    while (m.dist >= SPACING) { m.dist -= SPACING; spawnBar(); }
+
+    for (var i = bars.length - 1; i >= 0; i--) {
+      var b = bars[i];
+      b.x -= m.speed * dt;
+
+      if (!b.done && b.x + BAR_T < ball.x - R) { b.done = true; m.score++; m.pulse = 1; sfxScore(); }
+      if (b.x < -BAR_T - 6) { bars.splice(i, 1); continue; }
+
+      if (ball.x + R > b.x && ball.x - R < b.x + BAR_T) {
+        var free = b.side === 1 ? (ball.y - R >= b.h) : (ball.y + R <= 100 - b.h);
+        if (!free) { die(); return; }
+      }
+    }
+
+    updateParts(dt);
+  }
+
+  /* ---------------- drawing ---------------- */
+  function rr(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawBars() {
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#5ef0c8');
+    g.addColorStop(1, '#2bb7ff');
+    var w = BAR_T * S;
+    ctx.save();
+    ctx.shadowColor = 'rgba(70,220,255,0.55)';
+    ctx.shadowBlur = S * 2.2;
+    ctx.fillStyle = g;
+    for (var i = 0; i < bars.length; i++) {
+      var b = bars[i];
+      var x = b.x * S;
+      if (b.side === 1) {
+        rr(x, -S, w, b.h * S + S, w * 0.4);
+      } else {
+        rr(x, (100 - b.h) * S, w, b.h * S + S, w * 0.4);
+      }
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    ctx.save();
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      var a = Math.max(0, p.life / p.max);
+      ctx.globalAlpha = a * 0.9;
+      ctx.fillStyle = '#7ef0ff';
+      ctx.beginPath();
+      ctx.arc(p.x * S, p.y * S, Math.max(0.5, p.r * S * a), 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawBall() {
+    var i, a;
+    for (i = 0; i < trail.length; i++) {
+      a = (i + 1) / trail.length;
+      ctx.globalAlpha = a * 0.25;
+      ctx.fillStyle = '#5ce6ff';
+      ctx.beginPath();
+      ctx.arc(trail[i].x * S, trail[i].y * S, R * S * (0.3 + 0.7 * a), 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.save();
+    ctx.shadowColor = '#39e6ff';
+    ctx.shadowBlur = S * 2.6;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(ball.x * S, ball.y * S, R * S, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath();
+    ctx.arc(ball.x * S - R * S * 0.3, ball.y * S - R * S * 0.32, R * S * 0.34, 0, TAU);
+    ctx.fill();
+  }
+
+  function text(str, x, y, size, weight, color, alpha, glow) {
+    ctx.font = (weight || 800) + ' ' + Math.round(size * S) + 'px system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif';
+    ctx.fillStyle = color || '#eaf2ff';
+    ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+    ctx.shadowColor = glow || 'rgba(70,220,255,0.55)';
+    ctx.shadowBlur = S * 1.6;
+    ctx.fillText(str, x, y * S);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHUD() {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    var pulse = 0.55 + 0.45 * Math.sin(m.t * 4);
+
+    if (m.mode === 'play') {
+      ctx.save();
+      ctx.translate(FW / 2, 12 * S);
+      var k = 1 + m.pulse * 0.22;
+      ctx.scale(k, k);
+      text(String(m.score), 0, 0, 9, 800, '#ffffff', 1);
+      ctx.restore();
+      if (m.best > 0) text('BEST ' + m.best, FW / 2, 18, 3.2, 700, '#8fb8d8', 0.85, 'transparent');
+      return;
+    }
+
+    if (m.mode === 'menu') {
+      text('FLIP', FW / 2, 24, 14, 900, '#ffffff', 1);
+      text('One tap switches gravity.', FW / 2, 33, 3.6, 600, '#a8c8e0', 0.95, 'transparent');
+      text('Dodge the bars.', FW / 2, 38, 3.6, 600, '#a8c8e0', 0.95, 'transparent');
+      text('TAP TO START', FW / 2, 70, 4.6, 800, '#5ce6ff', 0.5 + 0.5 * pulse);
+      if (m.best > 0) text('BEST ' + m.best, FW / 2, 82, 3.4, 700, '#8fb8d8', 0.85, 'transparent');
+      return;
+    }
+
+    /* dead */
+    ctx.fillStyle = 'rgba(6,10,20,0.72)';
+    ctx.fillRect(0, 0, FW, H);
+    text('GAME OVER', FW / 2, 34, 7, 900, '#ffffff', 1);
+    text(String(m.score), FW / 2, 50, 14, 900, '#5ce6ff', 1);
+    if (m.newBest) {
+      text('NEW BEST!', FW / 2, 60, 3.6, 800, '#ffd257', 1, 'rgba(255,200,60,0.55)');
+    } else {
+      text('BEST ' + m.best, FW / 2, 60, 3.6, 700, '#8fb8d8', 0.9, 'transparent');
+    }
+    text('TAP TO PLAY AGAIN', FW / 2, 76, 4.4, 800, '#5ce6ff', (0.55 + 0.45 * pulse) * (m.lock > 0 ? 0.45 : 1));
+  }
+
+  function drawMute() {
+    var r = muteRect;
+    var cx = (r.x1 + r.x2) / 2, cy = (r.y1 + r.y2) / 2, s = ms * 0.46;
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = muted ? '#7f93a8' : '#9ceeFF';
+    ctx.lineWidth = Math.max(1.6, s * 0.16);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.62, cy - s * 0.24);
+    ctx.lineTo(cx - s * 0.18, cy - s * 0.24);
+    ctx.lineTo(cx + s * 0.24, cy - s * 0.6);
+    ctx.lineTo(cx + s * 0.24, cy + s * 0.6);
+    ctx.lineTo(cx - s * 0.18, cy + s * 0.24);
+    ctx.lineTo(cx - s * 0.62, cy + s * 0.24);
+    ctx.closePath();
+    ctx.stroke();
+    if (muted) {
+      ctx.beginPath();
+      ctx.moveTo(cx + s * 0.5, cy - s * 0.5);
+      ctx.lineTo(cx + s * 1.05, cy + s * 0.5);
+      ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(cx + s * 0.34, cy, s * 0.42, -0.7, 0.7); ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx + s * 0.34, cy, s * 0.78, -0.7, 0.7); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function draw() {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.022)';
+    ctx.fillRect(FX, 0, FW, H);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(FX, 0, FW, H);
+    ctx.clip();
+    ctx.translate(FX, 0);
+
+    /* scrolling speed lines */
+    ctx.strokeStyle = 'rgba(120,190,255,0.06)';
+    ctx.lineWidth = 1;
+    var step = 12 * S, off = bgOff * S;
+    for (var x = off - step; x < FW + step; x += step) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, H);
+      ctx.stroke();
+    }
+
+    var sh = m.shake;
+    if (sh > 0) {
+      ctx.save();
+      ctx.translate((Math.random() - 0.5) * sh * 10, (Math.random() - 0.5) * sh * 10);
+    }
+
+    drawBars();
+    drawParticles();
+    if (m.mode !== 'dead') drawBall();
+
+    if (sh > 0) ctx.restore();
+
+    drawHUD();
+    drawMute();
+    ctx.restore();
+
+    /* field edges */
+    ctx.fillStyle = 'rgba(110,220,255,0.10)';
+    ctx.fillRect(Math.round(FX), 0, 1, H);
+    ctx.fillRect(Math.round(FX + FW) - 1, 0, 1, H);
+  }
+
+  /* ---------------- loop ---------------- */
+  var last = 0;
+  function frame(now) {
+    if (!last) last = now;
+    var dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.05) dt = 0.05;   // clamp after a stall
+    if (dt < 0) dt = 0;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', function () { setTimeout(resize, 120); });
+
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
